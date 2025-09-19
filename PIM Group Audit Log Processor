@@ -1,0 +1,155 @@
+
+<#
+    Script Name      : [PIM Group Audit Log Processor]
+    Author           : Christopher Johnston
+    Organization     : It1 Source
+    Created          : [9-19-2025]
+    Purpose          : Connects to Microsoft Graph, retrieves PIM audit logs for groups,
+                       processes them to extract key details, deduplicates entries, and exports
+                       the results to a CSV file.
+    PowerShell       : 7.x
+    Modules Required : Microsoft.Graph (Install-Module Microsoft.Graph -Scope CurrentUser)
+    Prerequisites    : Appropriate permissions to read audit logs and role management in Azure AD.
+    Notes            : Ensure you have the Microsoft.Graph module installed and updated.
+    Change History   :
+        [9-19-2025] - Initial script creation.
+    Version          : 1.2
+
+    ---------------------------------------------------------------------------
+    This script is provided as-is without any warranty. All rights reserved.
+    ---------------------------------------------------------------------------
+#>
+
+# =========================
+# Settings
+# =========================
+$LookbackDays = 30  # change if you want a different window
+$ExportPath   = "/Users/christopher/Scripts/ASRC-PIM/ASRC_pim_audit_uniquev5.csv"
+
+# =========================
+# Connect to Microsoft Graph
+# =========================
+# Needs AuditLog.Read.All (audit), RoleManagement.Read.Directory (role defs), and Directory.Read.All (resolve UPNs)
+Connect-MgGraph -Scopes "AuditLog.Read.All","RoleManagement.Read.Directory","Directory.Read.All" | Out-Null
+
+# =========================
+# Time window (UTC ISO8601)
+# =========================
+$startDate = (Get-Date).AddDays(-1 * $LookbackDays).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$endDate   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+# =========================
+# Pull PIM audit events (page all)
+# =========================
+$pimlogs = Get-MgAuditLogDirectoryAudit -All `
+  -Filter "loggedByService eq 'PIM' and activityDateTime ge $startDate and activityDateTime le $endDate"
+
+# Quick sanity peek (optional)
+Write-Host "Fetched $($pimlogs.Count) PIM audit events between $startDate and $endDate`n" -ForegroundColor Cyan
+
+# =========================
+# Build RoleDefinition lookup
+# =========================
+$roleDefinitions = Get-MgRoleManagementDirectoryRoleDefinition -All
+$roleLookup = @{}
+foreach ($role in $roleDefinitions) { $roleLookup[$role.Id] = $role.DisplayName }
+
+# =========================
+# Helpers
+# =========================
+# Light user cache so we resolve each id -> UPN once
+$userCache = @{}
+function Resolve-UserUpn([string]$objectId) {
+    if (-not $objectId) { return $null }
+    if ($userCache.ContainsKey($objectId)) { return $userCache[$objectId] }
+    try {
+        $u = Get-MgUser -UserId $objectId -Property userPrincipalName -ErrorAction Stop
+        $userCache[$objectId] = $u.UserPrincipalName
+        return $u.UserPrincipalName
+    } catch { return $null }
+}
+
+# Pull a specific key from AdditionalDetails
+function Get-ADetail([object]$record,[string]$key) {
+    ($record.AdditionalDetails | Where-Object { $_.Key -eq $key } | Select-Object -First 1).Value
+}
+
+# =========================
+# Process rows
+# =========================
+$pimlogsProcessed = foreach ($log in $pimlogs) {
+    # Requestor (UPN if present; else app display name)
+    $requestor = $log.InitiatedBy.User.UserPrincipalName
+    if (-not $requestor) { $requestor = $log.InitiatedBy.App.DisplayName }
+
+    # Role name (resolve from RoleDefinition target when possible)
+    $roleDef  = $log.TargetResources | Where-Object { $_.Type -eq 'RoleDefinition' } | Select-Object -First 1
+    $roleName = $null
+    if ($roleDef -and $roleLookup.ContainsKey($roleDef.Id)) {
+        $roleName = $roleLookup[$roleDef.Id]
+    } elseif ($roleDef -and $roleDef.DisplayName) {
+        $roleName = $roleDef.DisplayName
+    } else {
+        $roleName = ($log.TargetResources | Select-Object -First 1).DisplayName
+    }
+
+    # Resource via AdditionalDetails.ResourceOriginId -> matching TargetResource.Id
+    $resourceOriginId = Get-ADetail $log 'ResourceOriginId'
+    $resourceTR = $null
+    if ($resourceOriginId) {
+        $resourceTR = $log.TargetResources | Where-Object { $_.Id -eq $resourceOriginId } | Select-Object -First 1
+    }
+    if (-not $resourceTR) {
+        $resourceTR = $log.TargetResources | Where-Object { $_.Type -in @('UnifiedGroup','Group') } | Select-Object -First 1
+        if (-not $resourceTR) { $resourceTR = $log.TargetResources | Where-Object { $_.DisplayName -like 'PIM -*' } | Select-Object -First 1 }
+        if (-not $resourceTR) { $resourceTR = $log.TargetResources | Select-Object -First 1 }
+    }
+    $resourceName = $resourceTR.DisplayName
+
+    # Scope (if not present, mirror resource)
+    $scope = Get-ADetail $log 'Scope'
+    if (-not $scope) { $scope = $resourceName }
+
+    # Affected user (works for auto-expire removals, activations, requests, etc.)
+    $userTR  = $log.TargetResources | Where-Object { $_.Type -eq 'User' } | Select-Object -First 1
+    $affectedUserDisplay = $userTR.DisplayName
+    $affectedUserUpn     = Resolve-UserUpn $userTR.Id
+
+    # Row to emit
+    $row = [PSCustomObject]@{
+        ActivityDisplayName   = $log.ActivityDisplayName
+        ActivityDateTime      = [DateTime]$log.ActivityDateTime
+        Requestor             = $requestor
+        PrimaryTargetRole     = $roleName
+        Resource              = $resourceName
+        Scope                 = $scope
+        AffectedUserDisplay   = $affectedUserDisplay
+        AffectedUserUPN       = $affectedUserUpn
+    }
+
+    # Print to console as we go (visible progress)
+    Write-Host ("[{0:u}] {1,-35} | {2,-36} | Role: {3,-14} | Affected: {4} {5}" -f `
+        $row.ActivityDateTime,
+        ($row.Requestor ?? ''),
+        ($row.Resource ?? ''),
+        ($row.PrimaryTargetRole ?? ''),
+        ($row.AffectedUserDisplay ?? ''),
+        ($(if ($row.AffectedUserUPN) { "($($row.AffectedUserUPN))" } else { "" }))) -ForegroundColor Gray
+
+    $row
+}
+
+# =========================
+# Deduplicate & Output
+# =========================
+$uniquePimLogs = $pimlogsProcessed |
+  Group-Object Requestor, PrimaryTargetRole, Resource |
+  ForEach-Object { $_.Group | Sort-Object ActivityDateTime -Descending | Select-Object -First 1 }
+
+Write-Host "`nMost-recent per Requestor/Role/Resource:" -ForegroundColor Cyan
+$uniquePimLogs | Sort-Object ActivityDateTime -Descending |
+  Format-Table ActivityDateTime, Requestor, PrimaryTargetRole, Resource, Scope, AffectedUserDisplay, AffectedUserUPN -AutoSize
+
+# Export
+$uniquePimLogs | Export-Csv -NoTypeInformation -Path $ExportPath
+Write-Host "`nDeduplicated audit logs exported to: $ExportPath" -ForegroundColor Green
